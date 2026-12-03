@@ -1,0 +1,1031 @@
+import { WALK_NODES, type LocalPoint } from '../data/campusGeometry';
+import type { GroupId } from './navigationEngine';
+
+export const IST_TIMEZONE = 'Asia/Kolkata';
+
+export interface IstClockParts {
+  dateIso: string; // YYYY-MM-DD in IST
+  minutesSinceMidnight: number;
+  clock24: string;
+  clock12: string;
+}
+
+export function getIstClockParts(ms: number = Date.now()): IstClockParts {
+  const formatter = new Intl.DateTimeFormat('en-GB', {
+    timeZone: IST_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  });
+  const parts = formatter.formatToParts(new Date(ms));
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    map[p.type] = p.value;
+  }
+  const year = map.year || '2026';
+  const month = map.month || '01';
+  const day = map.day || '01';
+  const hour = Number(map.hour ?? 0) % 24;
+  const minute = Number(map.minute ?? 0) % 60;
+  const totalMinutes = hour * 60 + minute;
+
+  return {
+    dateIso: `${year}-${month}-${day}`,
+    minutesSinceMidnight: totalMinutes,
+    clock24: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+    clock12: formatMinutesAs12HourClock(totalMinutes),
+  };
+}
+
+export function getMinutesFromTimestamp(ms: number): number {
+  return getIstClockParts(ms).minutesSinceMidnight;
+}
+
+export function formatMinutesAsClock(totalMinutes: number): string {
+  const clamped = ((Math.floor(totalMinutes) % 1440) + 1440) % 1440;
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function formatMinutesAs12HourClock(totalMinutes: number): string {
+  const clamped = ((Math.floor(totalMinutes) % 1440) + 1440) % 1440;
+  const h24 = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  const period = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${String(m).padStart(2, '0')} ${period}`;
+}
+
+export function parseClockToMinutes(clock: string): number | null {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(clock.trim());
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (!Number.isInteger(h) || !Number.isInteger(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return null;
+  }
+  return h * 60 + m;
+}
+
+export type ScheduleConflictCode =
+  | 'GROUP_B_AM_PM_TYPO'
+  | 'GROUP_B_MIME_MISSING_END_TIME'
+  | 'GROUP_C_MIME_MISSING_END_TIME'
+  | 'GROUP_C_MIME_DISPERSAL_OVERLAP';
+
+export interface ScheduleConflictFlag {
+  code: ScheduleConflictCode;
+  groupId: 'B' | 'C';
+  title: string;
+  description: string;
+  confirmed: boolean;
+}
+
+export interface GroupScheduleOverrides {
+  groupA: {
+    reportingMinutes: number; // 09:20 -> 560
+    mimeStartMinutes: number; // 09:30 -> 570
+    mimeEndMinutes: number; // 09:40 -> 580
+    explorationStartMinutes: number; // 09:40 -> 580
+    explorationEndMinutes: number; // 11:10 -> 670
+    seatedByMinutes: number; // 11:15 -> 675
+    stageStartMinutes: number; // 11:20 -> 680
+    stageEndMinutes: number; // 12:00 -> 720
+    dispersalStartMinutes: number; // 12:05 -> 725
+    dispersalEndMinutes: number; // 12:15 -> 735
+  };
+  groupB: {
+    reportingMinutes: number; // 09:30 -> 570
+    seatedByMinutes: number; // 09:40 -> 580
+    stageStartMinutes: number; // 09:45 -> 585
+    stageEndMinutes: number; // 10:30 -> 630
+    explorationStartMinutes: number; // 10:30 -> 630
+    explorationEndMinutes: number; // Official table typo says "10:30 - 12:00 am"; tentative 12:00 PM (720) pending Admin confirm
+    explorationEndConfirmed: boolean;
+    mimeStartMinutes: number; // 12:10 -> 730
+    mimeEndMinutes: number | null; // Missing end time in source table; tentative null -> resolves to dispersal
+    mimeEndConfirmed: boolean;
+    dispersalStartMinutes: number; // 12:20 -> 740
+    dispersalEndMinutes: number; // 12:30 -> 750
+  };
+  groupC: {
+    reportingMinutes: number; // 13:15 -> 795
+    seatedByMinutes: number; // 13:25 -> 805
+    stageStartMinutes: number; // 13:30 -> 810
+    stageEndMinutes: number; // 14:15 -> 855
+    explorationStartMinutes: number; // 14:15 -> 855
+    explorationEndMinutes: number; // 15:45 -> 945
+    mimeStartMinutes: number; // 15:50 -> 950
+    mimeEndMinutes: number | null; // Missing end time in source table + overlaps dispersal 15:50-16:00
+    mimeEndConfirmed: boolean;
+    dispersalStartMinutes: number; // 15:50 -> 950
+    dispersalEndMinutes: number; // 16:00 -> 960
+    overlapConfirmed: boolean;
+  };
+}
+
+export interface TimedCampusEvent {
+  id: string;
+  groupId: GroupId | 'ALL';
+  placeId: string;
+  title: string;
+  startMinutes: number;
+  endMinutes: number;
+}
+
+export interface AdminCampusConfig {
+  eventDate: string; // YYYY-MM-DD in IST
+  enforceEventDate: boolean; // When true, shows awaiting-event-date status outside eventDate
+  redRegistrationLocal: LocalPoint;
+  schedules: GroupScheduleOverrides;
+  zoneCapacities: Record<string, number>;
+  customEvents?: TimedCampusEvent[];
+  updatedAt: number;
+}
+
+export const GROUP_EXPLORATION_SEQUENCES: Record<GroupId, readonly string[]> = {
+  A: [
+    'spot-art-gallery',
+    'spot-thrift-store',
+    'spot-live-music',
+    'spot-simulation',
+    'spot-simulation-pathway',
+    'spot-food-stalls',
+    'spot-puppet-show',
+  ],
+  B: [
+    'spot-live-music',
+    'spot-simulation',
+    'spot-simulation-pathway',
+    'spot-food-stalls',
+    'spot-puppet-show',
+    'spot-thrift-store',
+    'spot-art-gallery',
+  ],
+  C: [
+    'spot-live-music',
+    'spot-simulation',
+    'spot-simulation-pathway',
+    'spot-food-stalls',
+    'spot-puppet-show',
+    'spot-thrift-store',
+    'spot-art-gallery',
+  ],
+};
+
+// Backward-compatible constant alias
+export const MAIN_TOUR_SEQUENCE = GROUP_EXPLORATION_SEQUENCES.A;
+
+export function createDefaultAdminConfig(todayIstIso: string = getIstClockParts().dateIso): AdminCampusConfig {
+  return {
+    eventDate: todayIstIso,
+    enforceEventDate: false,
+    redRegistrationLocal: { ...WALK_NODES.regRed.local },
+    schedules: {
+      groupA: {
+        reportingMinutes: 9 * 60 + 20,
+        mimeStartMinutes: 9 * 60 + 30,
+        mimeEndMinutes: 9 * 60 + 40,
+        explorationStartMinutes: 9 * 60 + 40,
+        explorationEndMinutes: 11 * 60 + 10,
+        seatedByMinutes: 11 * 60 + 15,
+        stageStartMinutes: 11 * 60 + 20,
+        stageEndMinutes: 12 * 60,
+        dispersalStartMinutes: 12 * 60 + 5,
+        dispersalEndMinutes: 12 * 60 + 15,
+      },
+      groupB: {
+        reportingMinutes: 9 * 60 + 30,
+        seatedByMinutes: 9 * 60 + 40,
+        stageStartMinutes: 9 * 60 + 45,
+        stageEndMinutes: 10 * 60 + 30,
+        explorationStartMinutes: 10 * 60 + 30,
+        explorationEndMinutes: 12 * 60,
+        explorationEndConfirmed: false,
+        mimeStartMinutes: 12 * 60 + 10,
+        mimeEndMinutes: null,
+        mimeEndConfirmed: false,
+        dispersalStartMinutes: 12 * 60 + 20,
+        dispersalEndMinutes: 12 * 60 + 30,
+      },
+      groupC: {
+        reportingMinutes: 13 * 60 + 15,
+        seatedByMinutes: 13 * 60 + 25,
+        stageStartMinutes: 13 * 60 + 30,
+        stageEndMinutes: 14 * 60 + 15,
+        explorationStartMinutes: 14 * 60 + 15,
+        explorationEndMinutes: 15 * 60 + 45,
+        mimeStartMinutes: 15 * 60 + 50,
+        mimeEndMinutes: null,
+        mimeEndConfirmed: false,
+        dispersalStartMinutes: 15 * 60 + 50,
+        dispersalEndMinutes: 16 * 60,
+        overlapConfirmed: false,
+      },
+    },
+    zoneCapacities: {},
+    customEvents: [],
+    updatedAt: Date.now(),
+  };
+}
+
+export function getScheduleConflicts(config: AdminCampusConfig, groupId?: GroupId): ScheduleConflictFlag[] {
+  const flags: ScheduleConflictFlag[] = [
+    {
+      code: 'GROUP_B_AM_PM_TYPO',
+      groupId: 'B',
+      title: 'Group B Exploration End Time ("10:30 - 12:00 am")',
+      description:
+        'Official schedule table lists "10:30 - 12:00 am" instead of 12:00 PM. Currently using 12:00 PM (tentative) until confirmed by Admin.',
+      confirmed: config.schedules.groupB.explorationEndConfirmed,
+    },
+    {
+      code: 'GROUP_B_MIME_MISSING_END_TIME',
+      groupId: 'B',
+      title: 'Group B Mime Show Missing End Time (12:10 PM)',
+      description:
+        'Official table lists start time 12:10 PM without an end time before 12:20–12:30 PM dispersal. Set or confirm Mime Show end time in Admin Controls.',
+      confirmed: config.schedules.groupB.mimeEndConfirmed,
+    },
+    {
+      code: 'GROUP_C_MIME_MISSING_END_TIME',
+      groupId: 'C',
+      title: 'Group C Mime Show Missing End Time (3:50 PM)',
+      description:
+        'Official table lists start time 3:50 PM without an explicit end time. Set or confirm end time in Admin Controls.',
+      confirmed: config.schedules.groupC.mimeEndConfirmed,
+    },
+    {
+      code: 'GROUP_C_MIME_DISPERSAL_OVERLAP',
+      groupId: 'C',
+      title: 'Group C Mime Show & Dispersal Overlap (3:50 PM)',
+      description:
+        'Official table lists both Mime Show (3:50 PM) and Dispersal & cars cleared (3:50–4:00 PM) starting at 3:50 PM. Confirm transition rule in Admin Controls.',
+      confirmed: config.schedules.groupC.overlapConfirmed,
+    },
+  ];
+  return groupId ? flags.filter((f) => f.groupId === groupId) : flags;
+}
+
+export type GuidedNavigationPhase =
+  | 'awaiting-event-date'
+  | 'registration'
+  | 'mime-show'
+  | 'mime-show-hold'
+  | 'stage-show'
+  | 'stage-show-hold'
+  | 'exploration'
+  | 'dispersal'
+  | 'concluded';
+
+export interface GuidedNavigationInput {
+  groupId: GroupId;
+  nowMinutes: number;
+  nowDateIst?: string;
+  registered: boolean;
+  arrivedPlaceIds: readonly string[];
+  config?: AdminCampusConfig;
+  atDispersalArea?: boolean;
+}
+
+export interface GuidedNavigationResult {
+  groupId: GroupId;
+  phase: GuidedNavigationPhase;
+  targetPlaceId: string | null;
+  targetLabel: string;
+  headline: string;
+  detail: string;
+  holdAtTarget: boolean;
+  holdUntilMinutes: number | null;
+  explorationSequence: readonly string[];
+  completedExplorationIds: string[];
+  activeStepIndex: number;
+  isMultiEventWindow: boolean;
+  concurrentQueue: Array<{
+    placeId: string;
+    title: string;
+    endMinutes: number;
+    completed: boolean;
+  }>;
+  unresolvedConflicts: ScheduleConflictFlag[];
+}
+
+export function isSimulationVisited(arrivedPlaceIds: readonly string[]): boolean {
+  return (
+    arrivedPlaceIds.includes('spot-simulation') ||
+    arrivedPlaceIds.includes('spot-simulation-pathway')
+  );
+}
+
+function isStopVisited(placeId: string, arrivedPlaceIds: readonly string[]): boolean {
+  return arrivedPlaceIds.includes(placeId);
+}
+
+export const PLACE_DISPLAY_NAMES: Record<string, string> = {
+  'spot-registration-desk': 'Registration Desk (Yoga Pavilion)',
+  'spot-registration-desk-red': 'Registration Desk',
+  'spot-ensemble': 'Mime Show (Football Field)',
+  'spot-stageshow': 'Stage Show Hall',
+  'spot-art-gallery': 'Art Walk (Art Gallery Walk)',
+  'spot-thrift-store': 'Thrift Store (Basketball Court)',
+  'spot-live-music': 'Live Music (Gray Plaza)',
+  'spot-simulation': 'Simulation Area (Gray Plaza)',
+  'spot-simulation-pathway': 'Simulation Area (Block Pathway)',
+  'spot-food-stalls': 'Food Stalls (Old Block Courtyard)',
+  'spot-puppet-show': 'Puppet Show (Front Entrance Dais)',
+  'spot-parking': 'Dispersal Area',
+  gate: 'Main Gate Exit',
+};
+
+export interface EndedEventAlert {
+  id: string;
+  title: 'Event Ended';
+  subtitle: string;
+}
+
+export function detectEndedEventAlert(
+  prev: GuidedNavigationResult | null,
+  next: GuidedNavigationResult,
+): EndedEventAlert | null {
+  if (!prev || prev.groupId !== next.groupId) return null;
+  if (
+    prev.phase === 'registration' ||
+    prev.phase === 'awaiting-event-date' ||
+    prev.phase === 'concluded'
+  ) {
+    return null;
+  }
+  if (prev.phase === next.phase && prev.targetPlaceId === next.targetPlaceId) {
+    return null;
+  }
+
+  const transitionId = `${next.groupId}:${prev.phase}->${next.phase}:${next.targetPlaceId ?? 'none'}`;
+
+  if (
+    (prev.phase === 'mime-show' || prev.phase === 'mime-show-hold') &&
+    next.phase !== 'mime-show' &&
+    next.phase !== 'mime-show-hold'
+  ) {
+    return {
+      id: transitionId,
+      title: 'Event Ended',
+      subtitle: 'Mime Show has ended — follow the updated path.',
+    };
+  }
+
+  if (
+    (prev.phase === 'stage-show' || prev.phase === 'stage-show-hold') &&
+    next.phase !== 'stage-show' &&
+    next.phase !== 'stage-show-hold'
+  ) {
+    return {
+      id: transitionId,
+      title: 'Event Ended',
+      subtitle: `${prev.targetLabel} has ended — follow the updated path.`,
+    };
+  }
+
+  if (prev.phase === 'exploration') {
+    const allStopsCompleted =
+      next.completedExplorationIds.length >= next.explorationSequence.length &&
+      next.completedExplorationIds.length > prev.completedExplorationIds.length;
+    if (
+      !allStopsCompleted &&
+      (next.phase === 'stage-show' ||
+        next.phase === 'mime-show' ||
+        next.phase === 'dispersal' ||
+        next.phase === 'concluded')
+    ) {
+      return {
+        id: transitionId,
+        title: 'Event Ended',
+        subtitle: `Explorations window has ended — follow the path to ${next.targetLabel}.`,
+      };
+    }
+  }
+
+  if (prev.phase === 'dispersal' && next.phase === 'concluded') {
+    return {
+      id: transitionId,
+      title: 'Event Ended',
+      subtitle: 'Campus program has ended — exit through Main Gate.',
+    };
+  }
+
+  return null;
+}
+
+function buildDispersalNavigation(
+  groupId: GroupId,
+  atDispersalArea: boolean,
+  arrivedPlaceIds: readonly string[],
+  holdUntilMinutes: number | null,
+  explorationSequence: readonly string[],
+  completedExplorationIds: string[],
+  unresolvedConflicts: ScheduleConflictFlag[],
+): GuidedNavigationResult {
+  const arrivedAtDispersal = atDispersalArea || arrivedPlaceIds.includes('spot-parking');
+  const arrivedAtGate = arrivedPlaceIds.includes('gate');
+
+  if (!arrivedAtDispersal && !arrivedAtGate) {
+    return {
+      groupId,
+      phase: 'dispersal',
+      targetPlaceId: 'spot-parking',
+      targetLabel: PLACE_DISPLAY_NAMES['spot-parking'],
+      headline: 'Proceed to Dispersal Area',
+      detail: 'Follow the active path to the South Driveway Dispersal Area.',
+      holdAtTarget: false,
+      holdUntilMinutes,
+      explorationSequence,
+      completedExplorationIds,
+      activeStepIndex: -1,
+      isMultiEventWindow: false,
+      concurrentQueue: [],
+      unresolvedConflicts,
+    };
+  }
+
+  return {
+    groupId,
+    phase: 'dispersal',
+    targetPlaceId: 'gate',
+    targetLabel: PLACE_DISPLAY_NAMES.gate,
+    headline: arrivedAtGate ? 'Exited at Main Gate' : 'Exit through Main Gate',
+    detail: arrivedAtGate
+      ? 'You have reached Main Gate.'
+      : groupId === 'B'
+        ? 'Follow the north Football Field perimeter path to exit through Main Gate.'
+        : 'Follow the south Football Field perimeter path to exit through Main Gate.',
+    holdAtTarget: arrivedAtGate,
+    holdUntilMinutes,
+    explorationSequence,
+    completedExplorationIds,
+    activeStepIndex: -1,
+    isMultiEventWindow: false,
+    concurrentQueue: [],
+    unresolvedConflicts,
+  };
+}
+
+export function computeGroupGuidedNavigation(
+  input: GuidedNavigationInput,
+): GuidedNavigationResult {
+  const {
+    groupId,
+    nowMinutes,
+    nowDateIst,
+    registered,
+    arrivedPlaceIds,
+    atDispersalArea = false,
+  } = input;
+  const config = input.config ?? createDefaultAdminConfig(nowDateIst);
+  const explorationSequence = GROUP_EXPLORATION_SEQUENCES[groupId];
+  const completedExplorationIds = explorationSequence.filter((id) =>
+    isStopVisited(id, arrivedPlaceIds),
+  );
+  const unresolvedConflicts = getScheduleConflicts(config, groupId).filter((c) => !c.confirmed);
+
+  const regPlaceId =
+    groupId === 'B' ? 'spot-registration-desk-red' : 'spot-registration-desk';
+
+  const emptyQueue: GuidedNavigationResult['concurrentQueue'] = [];
+
+  if (config.enforceEventDate && nowDateIst && nowDateIst !== config.eventDate) {
+    return {
+      groupId,
+      phase: 'awaiting-event-date',
+      targetPlaceId: null,
+      targetLabel: 'Scheduled Event Pending',
+      headline: 'Scheduled Event Pending',
+      detail: 'Guided campus routes activate automatically on the event day.',
+      holdAtTarget: false,
+      holdUntilMinutes: null,
+      explorationSequence,
+      completedExplorationIds,
+      activeStepIndex: -1,
+      isMultiEventWindow: false,
+      concurrentQueue: emptyQueue,
+      unresolvedConflicts,
+    };
+  }
+
+  // Evaluate any custom simultaneous or standalone timed events configured for this group in real time
+  const activeCustomEvents = (config.customEvents ?? [])
+    .filter(
+      (ev) =>
+        (ev.groupId === groupId || ev.groupId === 'ALL') &&
+        ev.startMinutes <= nowMinutes &&
+        nowMinutes < ev.endMinutes,
+    )
+    .sort((a, b) => a.endMinutes - b.endMinutes || a.startMinutes - b.startMinutes);
+
+  if (registered && activeCustomEvents.length > 0) {
+    const queue = activeCustomEvents.map((ev) => ({
+      placeId: ev.placeId,
+      title: ev.title || PLACE_DISPLAY_NAMES[ev.placeId] || ev.placeId,
+      endMinutes: ev.endMinutes,
+      completed: isStopVisited(ev.placeId, arrivedPlaceIds),
+    }));
+    const isMulti = queue.length > 1;
+    const nextIdx = queue.findIndex((item) => !item.completed);
+    if (isMulti && nextIdx >= 0) {
+      const target = queue[nextIdx];
+      return {
+        groupId,
+        phase: 'exploration',
+        targetPlaceId: target.placeId,
+        targetLabel: PLACE_DISPLAY_NAMES[target.placeId] ?? target.title,
+        headline: `Proceed to ${target.title}`,
+        detail: 'Follow the active path. Arrival automatically switches to the next venue.',
+        holdAtTarget: false,
+        holdUntilMinutes: target.endMinutes,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: nextIdx,
+        isMultiEventWindow: true,
+        concurrentQueue: queue,
+        unresolvedConflicts,
+      };
+    }
+    if (!isMulti) {
+      const only = queue[0];
+      return {
+        groupId,
+        phase: only.completed ? 'stage-show-hold' : 'stage-show',
+        targetPlaceId: only.placeId,
+        targetLabel: PLACE_DISPLAY_NAMES[only.placeId] ?? only.title,
+        headline: only.completed ? `At ${only.title}` : `Proceed to ${only.title}`,
+        detail: only.completed
+          ? 'Arrival confirmed. Next route will appear automatically when this event ends.'
+          : 'Follow the active highlighted path on the campus map.',
+        holdAtTarget: only.completed,
+        holdUntilMinutes: only.endMinutes,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: 0,
+        isMultiEventWindow: false,
+        concurrentQueue: queue,
+        unresolvedConflicts,
+      };
+    }
+  }
+
+  // Group A Background Schedule Logic (IST)
+  if (groupId === 'A') {
+    const s = config.schedules.groupA;
+    if (nowMinutes >= s.dispersalEndMinutes + 15) {
+      return {
+        groupId,
+        phase: 'concluded',
+        targetPlaceId: null,
+        targetLabel: 'Program Concluded',
+        headline: 'Group A Program Concluded',
+        detail: 'Please exit through Main Gate.',
+        holdAtTarget: false,
+        holdUntilMinutes: null,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: -1,
+        isMultiEventWindow: false,
+        concurrentQueue: emptyQueue,
+        unresolvedConflicts,
+      };
+    }
+
+    if (!registered) {
+      return {
+        groupId,
+        phase: 'registration',
+        targetPlaceId: regPlaceId,
+        targetLabel: PLACE_DISPLAY_NAMES[regPlaceId],
+        headline: 'Head to Registration Desk',
+        detail:
+          'Enter at Main Gate and follow the right path past the Football Field to the Yoga Pavilion Registration Desk.',
+        holdAtTarget: false,
+        holdUntilMinutes: null,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: -1,
+        isMultiEventWindow: false,
+        concurrentQueue: emptyQueue,
+        unresolvedConflicts,
+      };
+    }
+
+    if (nowMinutes >= s.stageEndMinutes) {
+      return buildDispersalNavigation(
+        groupId,
+        atDispersalArea,
+        arrivedPlaceIds,
+        s.dispersalEndMinutes,
+        explorationSequence,
+        completedExplorationIds,
+        unresolvedConflicts,
+      );
+    }
+
+    if (nowMinutes >= s.explorationEndMinutes) {
+      const atStage = arrivedPlaceIds.includes('spot-stageshow');
+      return {
+        groupId,
+        phase: atStage ? 'stage-show-hold' : 'stage-show',
+        targetPlaceId: 'spot-stageshow',
+        targetLabel: PLACE_DISPLAY_NAMES['spot-stageshow'],
+        headline: atStage ? 'At Stage Show Hall' : 'Proceed to Stage Show Hall',
+        detail: atStage
+          ? 'Arrival confirmed. Next path activates when the Stage Show concludes.'
+          : 'Follow the active path to Stage Show Hall.',
+        holdAtTarget: atStage,
+        holdUntilMinutes: s.stageEndMinutes,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: -1,
+        isMultiEventWindow: false,
+        concurrentQueue: emptyQueue,
+        unresolvedConflicts,
+      };
+    }
+
+    if (nowMinutes < s.mimeEndMinutes) {
+      const atMime = arrivedPlaceIds.includes('spot-ensemble');
+      return {
+        groupId,
+        phase: atMime ? 'mime-show-hold' : 'mime-show',
+        targetPlaceId: 'spot-ensemble',
+        targetLabel: PLACE_DISPLAY_NAMES['spot-ensemble'],
+        headline: atMime ? 'At Mime Show' : 'Proceed to Mime Show',
+        detail: atMime
+          ? 'Arrival confirmed. Next path activates when the Mime Show concludes.'
+          : 'Follow the green route to the Football Field Main Stage.',
+        holdAtTarget: atMime,
+        holdUntilMinutes: s.mimeEndMinutes,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: -1,
+        isMultiEventWindow: false,
+        concurrentQueue: emptyQueue,
+        unresolvedConflicts,
+      };
+    }
+
+    const exploreQueue = explorationSequence.map((id) => ({
+      placeId: id,
+      title: PLACE_DISPLAY_NAMES[id] ?? id,
+      endMinutes: s.explorationEndMinutes,
+      completed: isStopVisited(id, arrivedPlaceIds),
+    }));
+    const nextIdx = explorationSequence.findIndex((id) => !isStopVisited(id, arrivedPlaceIds));
+    if (nextIdx >= 0) {
+      const targetId = explorationSequence[nextIdx];
+      return {
+        groupId,
+        phase: 'exploration',
+        targetPlaceId: targetId,
+        targetLabel: PLACE_DISPLAY_NAMES[targetId] ?? targetId,
+        headline: `Proceed to ${PLACE_DISPLAY_NAMES[targetId]}`,
+        detail: 'Follow the active path. Reaching this venue advances automatically to the next stop.',
+        holdAtTarget: false,
+        holdUntilMinutes: s.explorationEndMinutes,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: nextIdx,
+        isMultiEventWindow: true,
+        concurrentQueue: exploreQueue,
+        unresolvedConflicts,
+      };
+    }
+
+    const atStageEarly = arrivedPlaceIds.includes('spot-stageshow');
+    return {
+      groupId,
+      phase: atStageEarly ? 'stage-show-hold' : 'stage-show',
+      targetPlaceId: 'spot-stageshow',
+      targetLabel: PLACE_DISPLAY_NAMES['spot-stageshow'],
+      headline: atStageEarly ? 'At Stage Show Hall' : 'Proceed to Stage Show Hall',
+      detail: 'Follow the active path to Stage Show Hall.',
+      holdAtTarget: atStageEarly,
+      holdUntilMinutes: s.stageEndMinutes,
+      explorationSequence,
+      completedExplorationIds,
+      activeStepIndex: explorationSequence.length - 1,
+      isMultiEventWindow: false,
+      concurrentQueue: emptyQueue,
+      unresolvedConflicts,
+    };
+  }
+
+  // Group B Background Schedule Logic (IST)
+  if (groupId === 'B') {
+    const s = config.schedules.groupB;
+    if (nowMinutes >= s.dispersalEndMinutes + 15) {
+      return {
+        groupId,
+        phase: 'concluded',
+        targetPlaceId: null,
+        targetLabel: 'Program Concluded',
+        headline: 'Group B Program Concluded',
+        detail: 'Please exit through Main Gate.',
+        holdAtTarget: false,
+        holdUntilMinutes: null,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: -1,
+        isMultiEventWindow: false,
+        concurrentQueue: emptyQueue,
+        unresolvedConflicts,
+      };
+    }
+
+    if (!registered) {
+      return {
+        groupId,
+        phase: 'registration',
+        targetPlaceId: regPlaceId,
+        targetLabel: PLACE_DISPLAY_NAMES[regPlaceId],
+        headline: 'Head to Registration Desk',
+        detail:
+          'Enter at Main Gate and follow the left path past the Football Field along the South Driveway to the Registration Desk.',
+        holdAtTarget: false,
+        holdUntilMinutes: null,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: -1,
+        isMultiEventWindow: false,
+        concurrentQueue: emptyQueue,
+        unresolvedConflicts,
+      };
+    }
+
+    const effectiveMimeEnd = s.mimeEndMinutes ?? s.dispersalStartMinutes;
+
+    if (nowMinutes >= Math.max(s.dispersalStartMinutes, effectiveMimeEnd)) {
+      return buildDispersalNavigation(
+        groupId,
+        atDispersalArea,
+        arrivedPlaceIds,
+        s.dispersalEndMinutes,
+        explorationSequence,
+        completedExplorationIds,
+        unresolvedConflicts,
+      );
+    }
+
+    const mimeActivationMinutes = Math.min(s.mimeStartMinutes - 5, s.explorationEndMinutes);
+    if (nowMinutes >= mimeActivationMinutes) {
+      const atMime = arrivedPlaceIds.includes('spot-ensemble');
+      return {
+        groupId,
+        phase: atMime ? 'mime-show-hold' : 'mime-show',
+        targetPlaceId: 'spot-ensemble',
+        targetLabel: PLACE_DISPLAY_NAMES['spot-ensemble'],
+        headline: atMime ? 'At Mime Show' : 'Proceed to Mime Show',
+        detail: atMime
+          ? 'Arrival confirmed. Next path activates when the Mime Show concludes.'
+          : 'Follow the red route to the Football Field Main Stage.',
+        holdAtTarget: atMime,
+        holdUntilMinutes: effectiveMimeEnd,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: -1,
+        isMultiEventWindow: false,
+        concurrentQueue: emptyQueue,
+        unresolvedConflicts,
+      };
+    }
+
+    if (nowMinutes < s.stageEndMinutes) {
+      const atStage = arrivedPlaceIds.includes('spot-stageshow');
+      return {
+        groupId,
+        phase: atStage ? 'stage-show-hold' : 'stage-show',
+        targetPlaceId: 'spot-stageshow',
+        targetLabel: PLACE_DISPLAY_NAMES['spot-stageshow'],
+        headline: atStage ? 'At Stage Show Hall' : 'Proceed to Stage Show Hall',
+        detail: atStage
+          ? 'Arrival confirmed. Next path activates when the Stage Show concludes.'
+          : 'Follow the red route to Stage Show Hall.',
+        holdAtTarget: atStage,
+        holdUntilMinutes: s.stageEndMinutes,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: -1,
+        isMultiEventWindow: false,
+        concurrentQueue: emptyQueue,
+        unresolvedConflicts,
+      };
+    }
+
+    const exploreQueueB = explorationSequence.map((id) => ({
+      placeId: id,
+      title: PLACE_DISPLAY_NAMES[id] ?? id,
+      endMinutes: s.explorationEndMinutes,
+      completed: isStopVisited(id, arrivedPlaceIds),
+    }));
+    const nextIdx = explorationSequence.findIndex((id) => !isStopVisited(id, arrivedPlaceIds));
+    if (nextIdx >= 0) {
+      const targetId = explorationSequence[nextIdx];
+      return {
+        groupId,
+        phase: 'exploration',
+        targetPlaceId: targetId,
+        targetLabel: PLACE_DISPLAY_NAMES[targetId] ?? targetId,
+        headline: `Proceed to ${PLACE_DISPLAY_NAMES[targetId]}`,
+        detail: 'Follow the active path. Reaching this venue advances automatically to the next stop.',
+        holdAtTarget: false,
+        holdUntilMinutes: s.explorationEndMinutes,
+        explorationSequence,
+        completedExplorationIds,
+        activeStepIndex: nextIdx,
+        isMultiEventWindow: true,
+        concurrentQueue: exploreQueueB,
+        unresolvedConflicts,
+      };
+    }
+
+    const atMimeEarly = arrivedPlaceIds.includes('spot-ensemble');
+    return {
+      groupId,
+      phase: atMimeEarly ? 'mime-show-hold' : 'mime-show',
+      targetPlaceId: 'spot-ensemble',
+      targetLabel: PLACE_DISPLAY_NAMES['spot-ensemble'],
+      headline: atMimeEarly ? 'At Mime Show' : 'Proceed to Mime Show',
+      detail: 'Follow the red route to the Football Field Main Stage.',
+      holdAtTarget: atMimeEarly,
+      holdUntilMinutes: effectiveMimeEnd,
+      explorationSequence,
+      completedExplorationIds,
+      activeStepIndex: explorationSequence.length - 1,
+      isMultiEventWindow: false,
+      concurrentQueue: emptyQueue,
+      unresolvedConflicts,
+    };
+  }
+
+  // Group C Background Schedule Logic (IST)
+  const s = config.schedules.groupC;
+  if (nowMinutes >= s.dispersalEndMinutes + 15) {
+    return {
+      groupId,
+      phase: 'concluded',
+      targetPlaceId: null,
+      targetLabel: 'Program Concluded',
+      headline: 'Group C Program Concluded',
+      detail: 'Please exit through Main Gate.',
+      holdAtTarget: false,
+      holdUntilMinutes: null,
+      explorationSequence,
+      completedExplorationIds,
+      activeStepIndex: -1,
+      isMultiEventWindow: false,
+      concurrentQueue: emptyQueue,
+      unresolvedConflicts,
+    };
+  }
+
+  if (!registered) {
+    return {
+      groupId,
+      phase: 'registration',
+      targetPlaceId: regPlaceId,
+      targetLabel: PLACE_DISPLAY_NAMES[regPlaceId],
+      headline: 'Head to Registration Desk',
+      detail:
+        'Enter at Main Gate and follow the right path past the Football Field to the Yoga Pavilion Registration Desk.',
+      holdAtTarget: false,
+      holdUntilMinutes: null,
+      explorationSequence,
+      completedExplorationIds,
+      activeStepIndex: -1,
+      isMultiEventWindow: false,
+      concurrentQueue: emptyQueue,
+      unresolvedConflicts,
+    };
+  }
+
+  const mimeEffectiveEnd = s.mimeEndMinutes ?? s.dispersalStartMinutes;
+
+  if (
+    nowMinutes >= s.dispersalEndMinutes ||
+    (nowMinutes >= s.dispersalStartMinutes &&
+      (s.overlapConfirmed
+        ? nowMinutes >= mimeEffectiveEnd
+        : atDispersalArea || arrivedPlaceIds.includes('spot-parking') || arrivedPlaceIds.includes('gate')))
+  ) {
+    return buildDispersalNavigation(
+      groupId,
+      atDispersalArea,
+      arrivedPlaceIds,
+      s.dispersalEndMinutes,
+      explorationSequence,
+      completedExplorationIds,
+      unresolvedConflicts,
+    );
+  }
+
+  const mimeStartLead = Math.min(s.mimeStartMinutes - 5, s.explorationEndMinutes);
+  if (nowMinutes >= mimeStartLead && nowMinutes < Math.max(s.mimeStartMinutes + 5, mimeEffectiveEnd)) {
+    const atMime = arrivedPlaceIds.includes('spot-ensemble');
+    return {
+      groupId,
+      phase: atMime ? 'mime-show-hold' : 'mime-show',
+      targetPlaceId: 'spot-ensemble',
+      targetLabel: PLACE_DISPLAY_NAMES['spot-ensemble'],
+      headline: atMime ? 'At Mime Show' : 'Proceed to Mime Show',
+      detail: atMime
+        ? 'Arrival confirmed. Next path activates when the Mime Show concludes.'
+        : 'Follow the blue route to the Football Field Main Stage.',
+      holdAtTarget: atMime,
+      holdUntilMinutes: mimeEffectiveEnd,
+      explorationSequence,
+      completedExplorationIds,
+      activeStepIndex: -1,
+      isMultiEventWindow: false,
+      concurrentQueue: emptyQueue,
+      unresolvedConflicts,
+    };
+  }
+
+  if (nowMinutes >= s.dispersalStartMinutes) {
+    return buildDispersalNavigation(
+      groupId,
+      atDispersalArea,
+      arrivedPlaceIds,
+      s.dispersalEndMinutes,
+      explorationSequence,
+      completedExplorationIds,
+      unresolvedConflicts,
+    );
+  }
+
+  if (nowMinutes < s.stageEndMinutes) {
+    const atStage = arrivedPlaceIds.includes('spot-stageshow');
+    return {
+      groupId,
+      phase: atStage ? 'stage-show-hold' : 'stage-show',
+      targetPlaceId: 'spot-stageshow',
+      targetLabel: PLACE_DISPLAY_NAMES['spot-stageshow'],
+      headline: atStage ? 'At Stage Show Hall' : 'Proceed to Stage Show Hall',
+      detail: atStage
+        ? 'Arrival confirmed. Next path activates when the Stage Show concludes.'
+        : 'Follow the blue route to Stage Show Hall.',
+      holdAtTarget: atStage,
+      holdUntilMinutes: s.stageEndMinutes,
+      explorationSequence,
+      completedExplorationIds,
+      activeStepIndex: -1,
+      isMultiEventWindow: false,
+      concurrentQueue: emptyQueue,
+      unresolvedConflicts,
+    };
+  }
+
+  const exploreQueueC = explorationSequence.map((id) => ({
+    placeId: id,
+    title: PLACE_DISPLAY_NAMES[id] ?? id,
+    endMinutes: s.explorationEndMinutes,
+    completed: isStopVisited(id, arrivedPlaceIds),
+  }));
+  const nextIdx = explorationSequence.findIndex((id) => !isStopVisited(id, arrivedPlaceIds));
+  if (nextIdx >= 0) {
+    const targetId = explorationSequence[nextIdx];
+    return {
+      groupId,
+      phase: 'exploration',
+      targetPlaceId: targetId,
+      targetLabel: PLACE_DISPLAY_NAMES[targetId] ?? targetId,
+      headline: `Proceed to ${PLACE_DISPLAY_NAMES[targetId]}`,
+      detail: 'Follow the active path. Reaching this venue advances automatically to the next stop.',
+      holdAtTarget: false,
+      holdUntilMinutes: s.explorationEndMinutes,
+      explorationSequence,
+      completedExplorationIds,
+      activeStepIndex: nextIdx,
+      isMultiEventWindow: true,
+      concurrentQueue: exploreQueueC,
+      unresolvedConflicts,
+    };
+  }
+
+  const atMimeEarly = arrivedPlaceIds.includes('spot-ensemble');
+  return {
+    groupId,
+    phase: atMimeEarly ? 'mime-show-hold' : 'mime-show',
+    targetPlaceId: 'spot-ensemble',
+    targetLabel: PLACE_DISPLAY_NAMES['spot-ensemble'],
+    headline: atMimeEarly ? 'At Mime Show' : 'Proceed to Mime Show',
+    detail: 'Follow the blue route to the Football Field Main Stage.',
+    holdAtTarget: atMimeEarly,
+    holdUntilMinutes: mimeEffectiveEnd,
+    explorationSequence,
+    completedExplorationIds,
+    activeStepIndex: explorationSequence.length - 1,
+    isMultiEventWindow: false,
+    concurrentQueue: emptyQueue,
+    unresolvedConflicts,
+  };
+}
